@@ -1,4 +1,5 @@
 use std::f32::consts::PI;
+use std::sync::LazyLock;
 
 use ::image::{DynamicImage, GenericImageView};
 use image::{GenericImage, Rgba};
@@ -50,22 +51,22 @@ fn rgb_component_to_linear(component: u8) -> f32 {
     }
 }
 
-#[inline]
-fn rgba_to_grayscale(r: u8, g: u8, b: u8, a: u8) -> f32 {
-    // Magic numbers from https://en.wikipedia.org/wiki/Grayscale#Converting_color_to_grayscale.
-    let luma = 0.2126 * rgb_component_to_linear(r)
-        + 0.7152 * rgb_component_to_linear(g)
-        + 0.0722 * rgb_component_to_linear(b);
-    let alpha = a as f32 / 255.0;
-    luma * alpha
-}
-
 impl LumaImage<f32> {
     pub fn colorimetric_grayscale_from(value: &DynamicImage) -> Self {
-        let lumas: Vec<f32> = value
-            .pixels()
-            .map(|(_, _, pixel)| rgba_to_grayscale(pixel[0], pixel[1], pixel[2], pixel[3]))
-            .collect();
+        // Only 256 different inputs reach the sRGB transfer function. Share
+        // their exact f32 values across all frames, including animated GIFs.
+        static LINEAR: LazyLock<[f32; 256]> =
+            LazyLock::new(|| std::array::from_fn(|i| rgb_component_to_linear(i as u8)));
+        let linear = &*LINEAR;
+        let luma = |r: u8, g: u8, b: u8| {
+            0.2126 * linear[r as usize] + 0.7152 * linear[g as usize] + 0.0722 * linear[b as usize]
+        };
+        let rgba = |[r, g, b, a]: [u8; 4]| luma(r, g, b) * (a as f32 / 255.0);
+        let lumas = match value {
+            DynamicImage::ImageRgb8(img) => img.pixels().map(|p| luma(p[0], p[1], p[2])).collect(),
+            DynamicImage::ImageRgba8(img) => img.pixels().map(|p| rgba(p.0)).collect(),
+            _ => value.pixels().map(|(_, _, p)| rgba(p.0)).collect(),
+        };
 
         LumaImage {
             width: value.width() as usize,
@@ -268,4 +269,42 @@ pub fn normalize_f32(v: &[f32]) -> Vec<f32> {
 
 pub fn lerp_f32(a: f32, t: f32, b: f32) -> f32 {
     a + t * (b - a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{GrayImage, Luma, Rgb, RgbImage, RgbaImage};
+
+    #[test]
+    fn colorimetric_grayscale_matches_direct_conversion() {
+        let rgb = RgbImage::from_fn(256, 1, |x, _| {
+            let component = x as u8;
+            Rgb([component, 255 - component, component.wrapping_mul(17)])
+        });
+        let rgba = RgbaImage::from_fn(256, 256, |x, y| {
+            let [r, g, b] = rgb.get_pixel(x, 0).0;
+            Rgba([r, g, b, y as u8])
+        });
+        let gray = GrayImage::from_fn(256, 1, |x, _| Luma([x as u8]));
+        for input in [
+            DynamicImage::ImageRgb8(rgb),
+            DynamicImage::ImageRgba8(rgba),
+            DynamicImage::ImageLuma8(gray),
+        ] {
+            let output = LumaImage::colorimetric_grayscale_from(&input);
+            assert_eq!(
+                output.pixels.len(),
+                input.width() as usize * input.height() as usize
+            );
+            for (x, y, Rgba([r, g, b, a])) in input.pixels() {
+                let luma = 0.2126 * rgb_component_to_linear(r)
+                    + 0.7152 * rgb_component_to_linear(g)
+                    + 0.0722 * rgb_component_to_linear(b);
+                let expected = luma * (a as f32 / 255.0);
+                let actual = output.get_pixel(x as usize, y as usize);
+                assert_eq!(actual.to_bits(), expected.to_bits(), "pixel ({x}, {y})");
+            }
+        }
+    }
 }
